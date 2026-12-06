@@ -357,30 +357,29 @@ void timing_measurement(size_t rounds, size_t m_size, char *o_file, uint64_t fla
         exit(1);
     }
 
-    // Generate initial random address for baseline measurements
-    addr_tuple tp = gen_addr_tuple(get_rnd_addr(mem.buffer, mem.size));
-
-    // Main measurement loop
+    // Each outer iteration draws a fresh anchor and 50 partners. The 10 repeats of a pair are
+    // spread over 10 passes through the partners, so they are spaced in time and a burst of
+    // misreads cannot make all of them agree.
     for (size_t i = 0; i < measurements; i++)
     {
-        // Perform multiple sub-measurements for each main measurement
-        for (int j = 0; j < 50; j++)
+        addr_tuple tp = gen_addr_tuple(get_rnd_addr(mem.buffer, mem.size));
+        addr_tuple partners[50];
+        for (int j = 0; j < 50; j++) {
+            partners[j] = gen_addr_tuple(get_rnd_addr(mem.buffer, mem.size));
+        }
+        for (int k = 0; k < 10; k++)
         {
-            uint64_t time = 0;
-            char *rnd_addr2 = get_rnd_addr(mem.buffer, mem.size);
-            addr_tuple tmp = gen_addr_tuple(rnd_addr2);
-            
-            // Take 10 timing samples and record each one
-            for (int k = 0; k < 10; k++)
+            for (int j = 0; j < 50; j++)
             {
-                time = time_tuple((volatile char *)tmp.v_addr, (volatile char *)tp.v_addr, rounds);
+                const addr_tuple &tmp = partners[j];
+                const uint64_t time = time_tuple((volatile char *)tmp.v_addr, (volatile char *)tp.v_addr, rounds);
                 // Log: physical addr1, physical addr2, timing, virtual addr1, virtual addr2
-                fprintf(log_file, "%lx,%lx,%ld, %lx, %lx\n", 
-                        (uint64_t)tp.p_addr, (uint64_t)tmp.p_addr, time, 
+                fprintf(log_file, "%lx,%lx,%ld, %lx, %lx\n",
+                        (uint64_t)tp.p_addr, (uint64_t)tmp.p_addr, time,
                         (uint64_t)tp.v_addr, (uint64_t)tmp.v_addr);
             }
         }
-        
+
         // Progress reporting every 100 measurements
         if (i % 100 == 0)
         {

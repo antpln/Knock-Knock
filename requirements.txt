@@ -1,6 +1,3 @@
-# Direct dependencies only; pip resolves compatible transitive versions
-# (numba, llvmlite, ... are pulled in by galois).
 numpy>=1.24
 pandas>=2.0
 matplotlib>=3.7
-galois>=0.3.8

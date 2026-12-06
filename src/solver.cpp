@@ -399,8 +399,23 @@ Validation validate(const std::vector<Pair>& pairs, uint64_t threshold,
 
 BankAnalysis analyze_banks(const std::vector<Pair>& pairs_in, const SweepParams& params) {
     BankAnalysis out;
+    // Repeated measurements of the same pair (--timing files) become one pair with the median
+    // latency; otherwise copies of a pair would land in both the training and held-out sets.
+    std::vector<Pair> sorted;
+    for (const Pair& p : pairs_in) {
+        if (p.a == p.b) continue;
+        sorted.push_back({std::min(p.a, p.b), std::max(p.a, p.b), p.latency});
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const Pair& x, const Pair& y) {
+        return x.a != y.a ? x.a < y.a : x.b != y.b ? x.b < y.b : x.latency < y.latency;
+    });
     std::vector<Pair> pairs;
-    for (const Pair& p : pairs_in) if (p.a != p.b) pairs.push_back(p);
+    for (size_t i = 0; i < sorted.size();) {
+        size_t j = i;
+        while (j < sorted.size() && sorted[j].a == sorted[i].a && sorted[j].b == sorted[i].b) ++j;
+        pairs.push_back(sorted[i + (j - i) / 2]);
+        i = j;
+    }
     if (pairs.size() < 1000) {
         out.reason = "fewer than 1000 pairs";
         return out;

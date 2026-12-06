@@ -13,6 +13,10 @@ jobs:
         run: make
       - name: Unit tests
         run: make test
+      - name: Python dependencies
+        run: pip install numpy pandas
+      - name: C++/Python differential test on synthetic datasets
+        run: tools/diff_test.sh 3
 
   cross-build:
     runs-on: ubuntu-latest
