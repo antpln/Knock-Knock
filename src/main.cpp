@@ -86,6 +86,7 @@ void print_usage() {
     fprintf(stderr, "  --threshold <cycles>           Fix the conflict threshold (default: chosen by held-out validation)\n");
     fprintf(stderr, "  --threshold-samples <n>        Number of samples for threshold detection (default: 100000)\n");
     fprintf(stderr, "  --threshold-method <m>         Preferred heuristic: legacy (default) or foot; the other is tried if it fails\n");
+    fprintf(stderr, "  --parallel                     Time A and B as independent back-to-back loads (for controllers that close idle rows)\n");
     fprintf(stderr, "  --relative                     Time pairs as the excess over a row-hit reference (robust to latency drift)\n");
     fprintf(stderr, "  --threshold-attempts <n>       Max sampling attempts, doubling samples each time (default: 3)\n\n");
     
@@ -341,6 +342,7 @@ int main(int argc, char** argv) {
               {"threshold-method", required_argument, 0, 1002},
               {"threshold-attempts", required_argument, 0, 1003},
               {"relative", no_argument, 0, 1005},
+              {"parallel", no_argument, 0, 1006},
               {"verify-masks", required_argument, 0, 1042},
               // Bank mask options
               {"bank-conflicts", required_argument, 0, 1010},
@@ -459,6 +461,9 @@ int main(int argc, char** argv) {
             }
             case 1005: // --relative
                 analysis_config.relative_timing = true;
+                break;
+            case 1006: // --parallel
+                g_parallel_timing = true;
                 break;
 
             // Bank mask options

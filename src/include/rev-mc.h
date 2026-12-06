@@ -10,6 +10,9 @@
 #include "utils.h"
 #include "unistd.h"
 
+/// Time pairs as independent back-to-back loads instead of a dependent chain (--parallel)
+extern bool g_parallel_timing;
+
 /**
  * @brief Address tuple structure linking virtual and physical addresses
  * 

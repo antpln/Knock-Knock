@@ -41,8 +41,50 @@ static inline uint64_t read_pmccntr(void)
 
 
 
+bool g_parallel_timing = false;
+
+#ifdef __powerpc64__
+static uint64_t measure_pair_parallel(volatile void*, volatile void*)
+{
+    fprintf(stderr, "--parallel is not supported on POWER\n");
+    exit(EXIT_FAILURE);
+}
+#else
+static inline uint64_t cycles(void)
+{
+#ifdef __aarch64__
+    return read_pmccntr();
+#else
+    return rdtsc();
+#endif
+}
+
+/**
+ * Times p1 and p2 together as two independent back-to-back loads (--parallel). A controller that closes
+ * a row once no request for it is queued never shows a conflict on a dependent
+ * p1 -> p2 chain, but does when p2 is already queued while p1 is served.
+ */
+static uint64_t measure_pair_parallel(volatile void* p1, volatile void* p2)
+{
+    clflush(p1);
+    clflush(p2);
+    mfence();
+    lfence();
+    uint64_t t0 = cycles();
+    char a = *(volatile char *)p1;
+    char b = *(volatile char *)p2;
+    asm volatile("" ::"r"(a), "r"(b));
+    mfence();
+    lfence();
+    return cycles() - t0;
+}
+#endif
+
 uint64_t measure_one_block_access_time(volatile void* p1, volatile void* p2)
 {
+    if (g_parallel_timing)
+        return measure_pair_parallel(p1, p2);
+
     uint64_t t0, t1;
     
     #if defined(__aarch64__)
