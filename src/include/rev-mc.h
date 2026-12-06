@@ -6,6 +6,7 @@
  * memory controller mappings through timing attacks and bitflip analysis.
  */
 
+#include <vector>
 #include "utils.h"
 #include "unistd.h"
 
@@ -62,3 +63,37 @@ uint64_t time_tuple(volatile char* a1, volatile char* a2, size_t rounds);
  * @param num_anchors Number of anchor addresses to test
  */
 void mapping_bitflip_probe(size_t m_size, size_t rounds, size_t flags, int num_anchors);
+
+/**
+ * @brief Times a2 after a1 as the excess over a row-hit reference
+ *
+ * Absolute latency drifts by tens of cycles over milliseconds, so a fixed threshold cannot
+ * classify it. The reference (a2 after its neighbouring cache line, same DRAM row) is timed
+ * just before and after the pair so that all three share the same system state.
+ *
+ * If the excess exceeds confirm_above (0 disables this), the pair is measured three more
+ * times, spaced apart in time, and the second smallest of the four excesses is returned: it
+ * is above confirm_above only if at least three of the four measurements were.
+ *
+ * @param rounds Number of timing rounds per median
+ * @param confirm_above Excess in cycles above which the pair is re-measured
+ * @return Excess latency in CPU cycles
+ */
+uint64_t time_excess(volatile char* a1, volatile char* a2, size_t rounds, uint64_t confirm_above);
+
+/**
+ * @brief Verifies bank masks by predicting conflicts on fresh pairs
+ *
+ * Pairs are built from the masks alone and timed with time_excess(). Pairs predicted to share
+ * a bank should conflict; pairs differing in a single mask, and random pairs, should not.
+ *
+ * @param masks Bank masks to verify
+ * @param rounds Number of timing rounds per median
+ * @param buffer Memory region to draw addresses from
+ * @param size Size of the memory region in bytes
+ * @param threshold Excess in cycles above which a pair counts as a conflict
+ * @param trials Pairs per class
+ * @return true if the predictions held
+ */
+bool verify_masks(const std::vector<uint64_t>& masks, size_t rounds, char* buffer, size_t size,
+                  uint64_t threshold, size_t trials = 300);

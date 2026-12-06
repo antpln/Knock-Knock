@@ -10,7 +10,9 @@ struct AnalysisConfig {
     // Threshold detection parameters
     size_t threshold_samples = 100000;
     uint64_t manual_threshold = 0;  // If non-zero, skip auto-detection
-    ThresholdMethod threshold_method = ThresholdMethod::Legacy;  // Auto-detection heuristic
+    ThresholdMethod threshold_method = ThresholdMethod::Legacy;  // Preferred auto-detection heuristic
+    bool relative_timing = false;  // Time pairs as the excess over a row-hit reference
+    size_t threshold_attempts = 3;  // Re-sample with twice the samples until the threshold passes its quality check
     
     // Bank mask detection parameters
     size_t bank_target_conflicts = 5000;
@@ -51,6 +53,7 @@ private:
     uint64_t flags_;
     void* mem_region_;
     uint64_t threshold_;
+    uint64_t confirm_above_ = 0;    // relative mode: re-measure pairs above this (0: off)
     unsigned int delay_us_;
     AnalysisConfig config_;
     std::vector<std::vector<bool>> bank_masks_;
@@ -64,7 +67,9 @@ private:
     void detect_threshold();
     void find_bank_masks();
     void find_row_masks();
+    void verify_bank_masks();
     
+    uint64_t measure_pair(void* p1, void* p2) const;
     std::vector<uint64_t> measure_random_latencies(size_t num_pairs);
     bool is_same_bank(uint64_t diff_mask) const;
     bool predict_conflict(uint64_t diff_mask) const;

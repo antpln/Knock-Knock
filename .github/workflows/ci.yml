@@ -13,3 +13,25 @@ jobs:
         run: make
       - name: Unit tests
         run: make test
+
+  cross-build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            pkg: g++-aarch64-linux-gnu
+            cxx: aarch64-linux-gnu-g++
+            experimental: false
+          - arch: ppc64le
+            pkg: g++-powerpc64le-linux-gnu
+            cxx: powerpc64le-linux-gnu-g++
+            experimental: true   # untested
+    continue-on-error: ${{ matrix.experimental }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross compiler
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.pkg }}
+      - name: Build (${{ matrix.arch }})
+        run: make CXX=${{ matrix.cxx }}

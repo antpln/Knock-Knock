@@ -25,6 +25,7 @@
 #include <getopt.h>
 #include <sys/mman.h>
 #include <errno.h>
+#include <vector>
 
 #include "utils.h"
 #include "rev-mc.h"
@@ -57,6 +58,7 @@ void print_usage() {
     fprintf(stderr, "  -h, --help                     Show this help message\n");
     fprintf(stderr, "  -v, --verbose                  Verbose output\n");
     fprintf(stderr, "  -c, --cpu <id>                 Pin to this CPU core (default: 3, else first allowed)\n");
+    fprintf(stderr, "  --verify-masks <m,m,...>       Check bank masks by timing predicted conflicts (needs --threshold, uses --relative timing)\n");
     fprintf(stderr, "  --full-analysis                Run full automated analysis (default mode)\n\n");
     
     fprintf(stderr, "Memory Configuration:\n");
@@ -68,7 +70,9 @@ void print_usage() {
     fprintf(stderr, "Threshold Detection Options:\n");
     fprintf(stderr, "  --threshold <cycles>           Manually set conflict threshold (skip auto-detection)\n");
     fprintf(stderr, "  --threshold-samples <n>        Number of samples for threshold detection (default: 100000)\n");
-    fprintf(stderr, "  --threshold-method <m>         Auto-detection heuristic: legacy (default) or foot\n\n");
+    fprintf(stderr, "  --threshold-method <m>         Preferred heuristic: legacy (default) or foot; the other is tried if it fails\n");
+    fprintf(stderr, "  --relative                     Time pairs as the excess over a row-hit reference (robust to latency drift)\n");
+    fprintf(stderr, "  --threshold-attempts <n>       Max sampling attempts, doubling samples each time (default: 3)\n\n");
     
     fprintf(stderr, "Bank Mask Detection Options:\n");
     fprintf(stderr, "  --bank-conflicts <n>           Target number of conflict samples (default: 5000)\n");
@@ -179,14 +183,9 @@ size_t get_total_memory_mb() {
 
 //-----------------------------------------------
 /**
- * @brief Pins the current process to a specific CPU core
- * 
- * Uses CPU affinity to ensure consistent timing measurements by
- * preventing the process from migrating between cores during execution.
- * This is crucial for accurate timing analysis in reverse engineering.
- * 
- * @param core_id The CPU core ID to pin the process to
- * @note Exits the program if unable to set CPU affinity
+ * @brief Chooses the CPU core to pin to when --cpu is not given
+ *
+ * Prefers core 3 (historical default), else the first core in the allowed set.
  */
 int default_core()
 {
@@ -207,6 +206,16 @@ int default_core()
     return 0;
 }
 
+/**
+ * @brief Pins the current process to a specific CPU core
+ * 
+ * Uses CPU affinity to ensure consistent timing measurements by
+ * preventing the process from migrating between cores during execution.
+ * This is crucial for accurate timing analysis in reverse engineering.
+ * 
+ * @param core_id The CPU core ID to pin the process to
+ * @note Exits the program if unable to set CPU affinity
+ */
 void pin_to_core(int core_id)
 {
     cpu_set_t cpuset;
@@ -277,9 +286,13 @@ int main(int argc, char** argv) {
     char*       o_file      = (char*) O_FILE_std; // Output file path
     size_t      mem_size_mb = MEM_SIZE_MB_std;   // Memory size in megabytes
     bool        run_timing = false;              // Whether to run timing measurements
+    bool        bank_subsample_set = false;      // --bank-subsample given
+    bool        bank_rounds_set = false;         // --bank-rounds given
+    std::vector<uint64_t> verify_list;           // Bank masks to check (--verify-masks)
     bool        run_bitflip = false;             // Whether to run bitflip analysis
     size_t      measurements = MEASUREMENTS_std;  // Number of measurements to perform
     double      mem_percent = 0.0;               // Memory size as percentage of total
+    bool        mem_size_set = false;            // -m given explicitly
     bool        use_percentage = false;          // Flag to use percentage instead of fixed size
     bool        auto_name = false;               // Flag to auto-generate filename based on hostname and size
     int         core_id   = -1;                 // CPU to pin to (-1: auto)
@@ -291,19 +304,6 @@ int main(int argc, char** argv) {
     // Set default flags for memory population and verbose output
     flags |= F_POPULATE;
     flags |= F_VERBOSE;
-
-    // Ensure running as root to access /proc/self/pagemap
-    if(geteuid() != 0) {
-    	fprintf(stderr, "[ERROR] - You need to run as root to access pagemap!\n");
-	exit(1);
-    }
-
-
-    // Prevent the kernel from swapping out our memory to ensure consistent timing
-    if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
-        perror("mlockall");
-        return 1;
-    }
 
     // Parse command-line arguments
     while (1) {
@@ -321,6 +321,9 @@ int main(int argc, char** argv) {
               {"threshold", required_argument, 0, 1000},
               {"threshold-samples", required_argument, 0, 1001},
               {"threshold-method", required_argument, 0, 1002},
+              {"threshold-attempts", required_argument, 0, 1003},
+              {"relative", no_argument, 0, 1005},
+              {"verify-masks", required_argument, 0, 1042},
               // Bank mask options
               {"bank-conflicts", required_argument, 0, 1010},
               {"bank-measurements", required_argument, 0, 1011},
@@ -365,6 +368,7 @@ int main(int argc, char** argv) {
                 break;
             case 'm': // Memory size in MB
                 if (!parse_positive(optarg, "memory size", &mem_size_mb)) return 1;
+                mem_size_set = true;
                 break;
             case 'r': // Number of timing rounds
                 if (!parse_positive(optarg, "number of rounds", &rounds)) return 1;
@@ -373,8 +377,13 @@ int main(int argc, char** argv) {
                 if (!parse_positive(optarg, "number of measurements", &measurements)) return 1;
                 break;
             case 'p': // Memory size as percentage
-                mem_percent = atof(optarg);
-                if (mem_percent <= 0.0 || mem_percent > 100.0) {
+                {
+                    char *end = NULL;
+                    errno = 0;
+                    mem_percent = strtod(optarg, &end);
+                    if (errno != 0 || end == optarg || *end != '\0') mem_percent = 0.0;
+                }
+                if (!(mem_percent > 0.0 && mem_percent <= 100.0)) {  // also rejects NaN
                     fprintf(stderr, "[ERROR] - Invalid memory percentage: %s (must be between 0 and 100)\n", optarg);
                     return 1;
                 }
@@ -403,6 +412,28 @@ int main(int argc, char** argv) {
                 }
                 break;
 
+            case 1003: // --threshold-attempts
+                if (!parse_positive(optarg, "threshold attempts", &analysis_config.threshold_attempts)) return 1;
+                break;
+
+            case 1042: { // --verify-masks 0xMASK,0xMASK,...
+                char *list = strdup(optarg), *save = NULL;
+                for (char *tok = strtok_r(list, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+                    char *end = NULL;
+                    unsigned long long m = strtoull(tok, &end, 0);
+                    if (end == tok || *end != '\0' || m == 0) {
+                        fprintf(stderr, "[ERROR] - Invalid mask: %s\n", tok);
+                        return 1;
+                    }
+                    verify_list.push_back(m);
+                }
+                free(list);
+                break;
+            }
+            case 1005: // --relative
+                analysis_config.relative_timing = true;
+                break;
+
             // Bank mask options
             case 1010: // --bank-conflicts
                 if (!parse_positive(optarg, "bank conflicts", &analysis_config.bank_target_conflicts)) return 1;
@@ -412,9 +443,11 @@ int main(int argc, char** argv) {
                 break;
             case 1012: // --bank-subsample
                 if (!parse_positive(optarg, "bank subsample size", &analysis_config.bank_subsample_size)) return 1;
+                bank_subsample_set = true;
                 break;
             case 1013: // --bank-rounds
                 if (!parse_positive(optarg, "bank rounds", &analysis_config.bank_repeat_rounds)) return 1;
+                bank_rounds_set = true;
                 break;
             case 1014: // --bank-attempts
                 if (!parse_positive(optarg, "bank attempts", &analysis_config.bank_max_attempts)) return 1;
@@ -452,6 +485,31 @@ int main(int argc, char** argv) {
         }
     }
     
+    if (use_percentage && mem_size_set) {
+        fprintf(stderr, "[ERROR] - Cannot specify both -m and -p options simultaneously\n");
+        return 1;
+    }
+
+    // Ensure running as root to access /proc/self/pagemap (checked after parsing so --help works)
+    if(geteuid() != 0) {
+    	fprintf(stderr, "[ERROR] - You need to run as root to access pagemap!\n");
+	exit(1);
+    }
+
+
+    // Prevent the kernel from swapping out our memory to ensure consistent timing
+    if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
+        perror("mlockall");
+        return 1;
+    }
+
+    // Relative timing leaves about 1% misclassified rows, so exact solves over big subsamples never
+    // succeed; small subsamples with many rounds do, and the candidates are validated afterwards.
+    if (analysis_config.relative_timing) {
+        if (!bank_subsample_set) analysis_config.bank_subsample_size = 40;
+        if (!bank_rounds_set) analysis_config.bank_repeat_rounds = 400;
+    }
+
     pin_to_core(core_id >= 0 ? core_id : default_core());
 
     // Check for conflicting options
@@ -466,6 +524,10 @@ int main(int argc, char** argv) {
         // Use percentage of total system memory
         size_t total_mem_mb = get_total_memory_mb();
         mem_size_mb = (size_t)(total_mem_mb * mem_percent / 100.0);
+        if (mem_size_mb == 0) {
+            fprintf(stderr, "[ERROR] - %.1f%% of %zu MB rounds down to 0 MB\n", mem_percent, total_mem_mb);
+            return 1;
+        }
         printf("[ LOG ] - Using %.1f%% of total memory (%zu MB out of %zu MB)\n", 
                mem_percent, mem_size_mb, total_mem_mb);
         m_size = MB(mem_size_mb);
@@ -481,6 +543,22 @@ int main(int argc, char** argv) {
         printf("[ LOG ] - Auto-generated output filename: %s\n", o_file);
     }
     
+    if (!verify_list.empty()) {
+        if (analysis_config.manual_threshold == 0) {
+            fprintf(stderr, "[ERROR] - --verify-masks needs --threshold (excess over the row-hit reference, in cycles)\n");
+            return 1;
+        }
+        mem_buff_t mem = { .buffer = NULL, .size = m_size, .flags = flags };
+        if (alloc_buffer(&mem) != 0) {
+            fprintf(stderr, "[ERROR] - Buffer allocation failed.\n");
+            return 1;
+        }
+        const bool passed = verify_masks(verify_list, rounds, mem.buffer, mem.size,
+                                         analysis_config.manual_threshold);
+        free_buffer(&mem);
+        return passed ? 0 : 1;
+    }
+
     // Execute the selected mode (full analysis is the default)
     if (run_timing || run_bitflip) {
         // The legacy modes write into data/

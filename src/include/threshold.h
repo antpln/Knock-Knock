@@ -33,4 +33,17 @@ ThresholdDetectionResult detect_latency_threshold(
     double fallback_quantile = 0.95,
     ThresholdMethod method = ThresholdMethod::Legacy);
 
+/**
+ * Runs the preferred method and, only if its result fails the quality check, the other
+ * method on the same samples. A valid result wins; if neither is valid the one with the
+ * higher confidence is returned (the preferred method on ties). *used (optional) receives
+ * the method whose result was returned.
+ */
+ThresholdDetectionResult detect_latency_threshold_auto(
+    const std::vector<uint64_t>& latencies,
+    ThresholdMethod preferred,
+    ThresholdMethod* used = nullptr,
+    int smoothing_window = 7,
+    double fallback_quantile = 0.95);
+
 #endif // THRESHOLD_H

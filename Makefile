@@ -10,7 +10,7 @@ SRCS = src/main.cpp src/utils.cpp src/rev-mc.cpp src/full_analysis.cpp src/linal
 OBJS = $(SRCS:.cpp=.o)
 
 # Tests
-TEST_TARGETS = tests/bin/test_threshold tests/bin/test_linalg
+TEST_TARGETS = tests/bin/test_threshold tests/bin/test_linalg tests/bin/test_masks
 
 # Target executable
 TARGET = main
@@ -43,6 +43,11 @@ $(TARGET): $(OBJS)
 tests/bin/test_threshold: tests/threshold/test_threshold.cpp src/threshold.cpp src/include/threshold.h
 	mkdir -p tests/bin
 	$(CXX) $(CXXFLAGS) tests/threshold/test_threshold.cpp src/threshold.cpp -o $@ $(LDFLAGS)
+
+# test_masks includes full_analysis.cpp directly to reach its internal mask routines
+tests/bin/test_masks: tests/masks/test_masks.cpp src/full_analysis.cpp src/linalg.cpp src/threshold.cpp src/utils.cpp src/rev-mc.cpp
+	mkdir -p tests/bin
+	$(CXX) $(CXXFLAGS) tests/masks/test_masks.cpp src/linalg.cpp src/threshold.cpp src/utils.cpp src/rev-mc.cpp -o $@ $(LDFLAGS)
 
 tests/bin/test_linalg: tests/linalg/test_linalg.cpp src/linalg.cpp src/include/linalg.h
 	mkdir -p tests/bin

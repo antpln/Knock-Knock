@@ -581,3 +581,110 @@ void mapping_bitflip_probe(size_t m_size, size_t rounds, size_t flags, int num_a
     free_buffer(&mem);
     printf("Bank-probing complete. Data saved to %s\n", log_file_name);
 }
+
+
+/**
+ * @brief Busy-waits for the given number of microseconds
+ *
+ * Sleeping would let the core drop to a low-power state and skew the next measurement.
+ */
+static void spin_us(long us)
+{
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    do {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    } while ((now.tv_sec - start.tv_sec) * 1000000L + (now.tv_nsec - start.tv_nsec) / 1000L < us);
+}
+
+#define CONFIRM_REPEATS 3     // Extra measurements of a suspected conflict
+#define CONFIRM_GAP_US  300   // Spacing between them
+
+uint64_t time_excess(volatile char *a1, volatile char *a2, size_t rounds, uint64_t confirm_above)
+{
+    // a2 ^ 64 is the neighbouring cache line, in the same DRAM row as a2
+    volatile char *neighbour = (volatile char *)((uintptr_t)a2 ^ 64);
+
+    auto excess_once = [&]() {
+        const uint64_t ref_before = time_tuple(neighbour, a2, rounds);
+        const uint64_t pair = time_tuple(a1, a2, rounds);
+        const uint64_t ref_after = time_tuple(neighbour, a2, rounds);
+        const double ref = (ref_before + ref_after) / 2.0;
+        return pair > ref ? (uint64_t)(pair - ref + 0.5) : (uint64_t)0;
+    };
+
+    uint64_t samples[CONFIRM_REPEATS + 1];
+    samples[0] = excess_once();
+    if (confirm_above == 0 || samples[0] <= confirm_above) {
+        return samples[0];
+    }
+
+    // Misreads come in bursts of about a millisecond, genuine conflicts persist
+    for (int i = 1; i <= CONFIRM_REPEATS; i++) {
+        spin_us(CONFIRM_GAP_US);
+        samples[i] = excess_once();
+    }
+    std::sort(samples, samples + CONFIRM_REPEATS + 1);
+    return samples[1];
+}
+
+#define VERIFY_MIN_SAME_RATE   0.8    // Predicted same-bank pairs that must conflict
+#define VERIFY_MAX_OTHER_RATE  0.05   // Other pairs that may conflict
+
+bool verify_masks(const std::vector<uint64_t> &masks, size_t rounds, char *buffer, size_t size,
+                  uint64_t threshold, size_t trials)
+{
+    // Random cache lines and the bank each mask set predicts for them
+    struct Line { char *v; uint32_t bank; };
+    std::vector<Line> pool;
+    for (size_t i = 0; i < 400000; i++) {
+        char *v = (char *)((uintptr_t)get_rnd_addr(buffer, size) & ~(uintptr_t)63);
+        const uint64_t p = virt_to_phys((uint64_t)v);
+        if (p == 0) continue;
+        uint32_t bank = 0;
+        for (size_t m = 0; m < masks.size(); m++) {
+            bank |= (uint32_t)__builtin_parityll(p & masks[m]) << m;
+        }
+        pool.push_back({v, bank});
+    }
+    printf("[ LOG ] - Pool of %zu addresses, %zu masks (%zu predicted banks).\n",
+           pool.size(), masks.size(), (size_t)1 << masks.size());
+
+    // Classes: 0 = same bank, 1..n = differs in mask i-1 only, n+1 = any other bank
+    const size_t n = masks.size();
+    std::mt19937_64 rng{std::random_device{}()};
+    std::vector<size_t> pairs(n + 2, 0), conflicts(n + 2, 0);
+    for (size_t t = 0; t < trials; t++) {
+        const Line &first = pool[rng() % pool.size()];
+        for (size_t cls = 0; cls < n + 2; cls++) {
+            const Line *second = NULL;
+            for (int tries = 0; tries < 200000 && second == NULL; tries++) {
+                const Line &cand = pool[rng() % pool.size()];
+                const uint32_t diff = first.bank ^ cand.bank;
+                const bool match = cls == 0 ? diff == 0 : (cls <= n ? diff == (1u << (cls - 1)) : diff != 0);
+                if (match && cand.v != first.v) second = &cand;
+            }
+            if (second == NULL) continue;
+            pairs[cls]++;
+            if (time_excess(second->v, first.v, rounds, threshold) > threshold) conflicts[cls]++;
+        }
+    }
+
+    printf("\n%-28s %8s %10s %8s\n", "pair class", "pairs", "conflicts", "rate");
+    for (size_t cls = 0; cls < n + 2; cls++) {
+        char label[48];
+        if (cls == 0) snprintf(label, sizeof(label), "same bank");
+        else if (cls <= n) snprintf(label, sizeof(label), "differs in mask %zu only", cls - 1);
+        else snprintf(label, sizeof(label), "other bank");
+        printf("%-28s %8zu %10zu %7.1f%%\n", label, pairs[cls], conflicts[cls],
+               pairs[cls] ? 100.0 * conflicts[cls] / pairs[cls] : 0.0);
+    }
+
+    // The masks hold if same-bank pairs conflict and no other class does
+    bool passed = pairs[0] > 0 && conflicts[0] >= VERIFY_MIN_SAME_RATE * pairs[0];
+    for (size_t cls = 1; cls < n + 2; cls++) {
+        passed = passed && conflicts[cls] <= VERIFY_MAX_OTHER_RATE * pairs[cls];
+    }
+    printf("[ %s ] - Prediction test %s.\n", passed ? "LOG" : "WARN", passed ? "passed" : "failed");
+    return passed;
+}
