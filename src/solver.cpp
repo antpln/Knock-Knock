@@ -333,6 +333,34 @@ SolveResult solve_constraints(const std::vector<uint64_t>& constraints_in,
         res.reason = "recovered space has dimension > 22";
         return res;
     }
+    // Rarely varying bits were left out of the solve. They can still be assigned mask by mask:
+    // for a mask m, m and m ^ e_b differ only on the constraint rows where bit b differs, and
+    // on each of those rows exactly one of them is violated. The right variant is violated
+    // only by mislabelled rows, so a clear majority decides; otherwise the bit stays unresolved.
+    // (Whether e_b alone is a mask cannot be decided this way and is not attempted.)
+    for (int b = 0; b < 64; ++b) {
+        if (!((res.unresolved_bits >> b) & 1)) continue;
+        std::vector<uint64_t> rows;
+        for (uint64_t d : constraints) if ((d >> b) & 1) rows.push_back(d);
+        if (rows.size() < 5) continue;
+        std::vector<uint64_t> decided = found;
+        bool clear = true;
+        for (uint64_t& m : decided) {
+            size_t odd = 0;
+            for (uint64_t d : rows) odd += parity(d & m);
+            const size_t even = rows.size() - odd;
+            const double margin = std::fabs((double)odd - (double)even);
+            if (margin < 2.0 * std::sqrt((double)rows.size())) { clear = false; break; }
+            if (odd > even) m ^= 1ULL << b;   // m is violated by most rows: the bit belongs in it
+        }
+        if (!clear) continue;
+        found = canonical_basis(decided);
+        res.unresolved_bits &= ~(1ULL << b);
+        res.columns |= 1ULL << b;
+    }
+    found = canonical_basis(found);
+    res.basis = min_weight_basis(found);
+
     // Final statistics on the original data, each vector against the others
     std::vector<std::string> weak;
     for (size_t i = 0; i < res.basis.size(); ++i) {

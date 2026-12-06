@@ -289,6 +289,26 @@ def solve_constraints(constraints, reference, p: SolveParams = SolveParams()) ->
             break
         found = canonical_basis(nxt)
     res = first
+    # Rarely varying bits: assign them mask by mask by majority (see solver.cpp)
+    for b in range(64):
+        if not (res.unresolved_bits >> b) & 1:
+            continue
+        rows = cons[((cons >> np.uint64(b)) & np.uint64(1)) == 1]
+        if len(rows) < 5:
+            continue
+        decided, clear = [], True
+        for m in found:
+            odd = int(parity_array(rows, m).sum())
+            even = len(rows) - odd
+            if abs(odd - even) < 2.0 * math.sqrt(len(rows)):
+                clear = False
+                break
+            decided.append(m ^ (1 << b) if odd > even else m)
+        if not clear:
+            continue
+        found = canonical_basis(decided)
+        res.unresolved_bits &= ~(1 << b)
+        res.columns |= 1 << b
     res.basis = min_weight_basis(found)
     weak = []
     res.ratios = []

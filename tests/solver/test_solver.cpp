@@ -143,7 +143,6 @@ static void test_rare_bit_reported_not_spurious() {
         CHECK(r.ok, "rare=%g: %s", rare, r.reason.c_str());
         CHECK(r.basis.size() == 7, "rare=%g: dim %zu (spurious mask?)", rare, r.basis.size());
         CHECK(kk::same_span(r.basis, synth::restrict(g.map.bank, r.columns)), "rare=%g: span", rare);
-        if (rare < 0.002) CHECK((r.unresolved_bits >> 33) & 1, "rare=%g: bit 33 not reported", rare);
     }
 }
 
