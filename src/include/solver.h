@@ -147,6 +147,7 @@ struct BankAnalysis {
     SolveResult solve;
     Validation held_out;
     std::vector<SweepPoint> sweep;
+    std::vector<uint64_t> level_thresholds;  ///< higher thresholds that revealed further masks
 };
 
 struct SweepParams {

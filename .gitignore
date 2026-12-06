@@ -19,3 +19,4 @@ data/
 # Python cache
 __pycache__/
 *.d
+tests/bin/

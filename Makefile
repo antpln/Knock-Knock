@@ -6,7 +6,7 @@ CXXFLAGS = -std=c++11 -O2 -g -Wall -Wextra -MMD -MP -Isrc/include -Ienable_arm_p
 LDFLAGS = -lrt -lpthread
 
 # Source files
-SRCS = src/main.cpp src/utils.cpp src/rev-mc.cpp src/full_analysis.cpp src/linalg.cpp src/threshold.cpp src/solver.cpp
+SRCS = src/main.cpp src/utils.cpp src/rev-mc.cpp src/full_analysis.cpp src/linalg.cpp src/threshold.cpp src/solver.cpp src/pipeline.cpp
 OBJS = $(SRCS:.cpp=.o)
 
 # Tests

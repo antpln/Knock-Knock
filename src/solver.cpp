@@ -474,13 +474,56 @@ BankAnalysis analyze_banks(const std::vector<Pair>& pairs_in, const SweepParams&
     out.threshold = b.threshold;
     out.solve = b.solve;
     out.held_out = b.held_out;
-    if (b.held_out.predicted_same < 20) {
+
+    // Latency levels: if pairs differing only in some bank function show an intermediate
+    // latency (bank group, sub-channel, multi-chip parts), the chosen threshold counts them as
+    // conflicts and that function is missed. Within the pairs predicted same-bank, look for a
+    // higher threshold whose conflicts are explained by further masks, validated on held-out
+    // pairs of the same class. On single-level data no candidate passes the enrichment test.
+    for (int level = 0; level < 3; ++level) {
+        std::vector<Pair> tr, te;
+        for (const Pair& p : train) if (same_class(p.a ^ p.b, out.solve.basis)) tr.push_back(p);
+        for (const Pair& p : test) if (same_class(p.a ^ p.b, out.solve.basis)) te.push_back(p);
+        if (tr.size() < 500 || te.size() < 100) break;
+        std::vector<uint64_t> l;
+        for (const Pair& p : tr) l.push_back(p.latency);
+        std::sort(l.begin(), l.end());
+        std::vector<uint64_t> ref;
+        for (const Pair& p : tr) ref.push_back(p.a ^ p.b);
+        double best_j = 0;
+        uint64_t best_t = 0;
+        std::vector<uint64_t> best_new;
+        for (int i = 1; i < 20; ++i) {
+            const uint64_t t2 = l[l.size() * i / 20];
+            if (t2 <= out.threshold) continue;
+            std::vector<uint64_t> cons;
+            for (const Pair& p : tr) if (p.latency > t2) cons.push_back(p.a ^ p.b);
+            if (cons.size() < 50) continue;
+            const SolveResult r = solve_constraints(cons, ref, params.solve);
+            if (!r.ok) continue;
+            const Validation v = validate(te, t2, r.basis);
+            if (v.predicted_same >= 20 && v.j > best_j) {
+                best_j = v.j;
+                best_t = t2;
+                best_new = r.basis;
+            }
+        }
+        if (best_j < params.min_j) break;
+        std::vector<uint64_t> merged = out.solve.basis;
+        merged.insert(merged.end(), best_new.begin(), best_new.end());
+        if (rank(merged) == out.solve.basis.size()) break;
+        out.solve.basis = min_weight_basis(merged);
+        out.solve.stats.clear();   // computed for the previous basis
+        out.level_thresholds.push_back(best_t);
+        out.held_out = validate(test, out.threshold, out.solve.basis);
+    }
+    if (out.held_out.predicted_same < 20) {
         out.reason = "too few held-out pairs predicted same-bank to validate";
         return out;
     }
-    if (b.held_out.j < params.min_j) {
+    if (out.held_out.j < params.min_j) {
         char buf[160];
-        snprintf(buf, sizeof(buf), "held-out separation J=%.2f below %.2f", b.held_out.j, params.min_j);
+        snprintf(buf, sizeof(buf), "held-out separation J=%.2f below %.2f", out.held_out.j, params.min_j);
         out.reason = buf;
         return out;
     }
