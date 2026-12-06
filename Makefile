@@ -6,11 +6,11 @@ CXXFLAGS = -std=c++11 -O2 -g -Wall -Wextra -MMD -MP -Isrc/include -Ienable_arm_p
 LDFLAGS = -lrt -lpthread
 
 # Source files
-SRCS = src/main.cpp src/utils.cpp src/rev-mc.cpp src/full_analysis.cpp src/linalg.cpp src/threshold.cpp
+SRCS = src/main.cpp src/utils.cpp src/rev-mc.cpp src/full_analysis.cpp src/linalg.cpp src/threshold.cpp src/solver.cpp
 OBJS = $(SRCS:.cpp=.o)
 
 # Tests
-TEST_TARGETS = tests/bin/test_threshold tests/bin/test_linalg tests/bin/test_masks
+TEST_TARGETS = tests/bin/test_threshold tests/bin/test_linalg tests/bin/test_masks tests/bin/test_solver
 
 # Target executable
 TARGET = main
@@ -48,6 +48,10 @@ tests/bin/test_threshold: tests/threshold/test_threshold.cpp src/threshold.cpp s
 tests/bin/test_masks: tests/masks/test_masks.cpp src/full_analysis.cpp src/linalg.cpp src/threshold.cpp src/utils.cpp src/rev-mc.cpp
 	mkdir -p tests/bin
 	$(CXX) $(CXXFLAGS) tests/masks/test_masks.cpp src/linalg.cpp src/threshold.cpp src/utils.cpp src/rev-mc.cpp -o $@ $(LDFLAGS)
+
+tests/bin/test_solver: tests/solver/test_solver.cpp tests/synth.h src/solver.cpp src/include/solver.h
+	mkdir -p tests/bin
+	$(CXX) $(CXXFLAGS) tests/solver/test_solver.cpp src/solver.cpp -o $@ $(LDFLAGS)
 
 tests/bin/test_linalg: tests/linalg/test_linalg.cpp src/linalg.cpp src/include/linalg.h
 	mkdir -p tests/bin
