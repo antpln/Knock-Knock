@@ -66,6 +66,7 @@ static inline uint64_t cycles(void)
  */
 static uint64_t measure_pair_parallel(volatile void* p1, volatile void* p2)
 {
+    asm volatile("" ::"r"(*(volatile char *)p1), "r"(*(volatile char *)p2));  // warm the TLB
     clflush(p1);
     clflush(p2);
     mfence();

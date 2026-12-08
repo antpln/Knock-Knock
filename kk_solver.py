@@ -310,6 +310,14 @@ def solve_constraints(constraints, reference, p: SolveParams = SolveParams()) ->
         res.unresolved_bits &= ~(1 << b)
         res.columns |= 1 << b
     res.basis = min_weight_basis(found)
+    i = 0  # re-test each vector on the pairs satisfying all the others (see solver.cpp)
+    while i < len(res.basis) and len(res.basis) > 1:
+        others = res.basis[:i] + res.basis[i + 1:]
+        cf, rf = cons[same_class_array(cons, others)], ref_all[same_class_array(ref_all, others)]
+        if len(rf) >= 200 and len(cf) >= 30 and not _coset_test(res.basis[i], [], cf, rf, p)[0]:
+            res.basis, i = min_weight_basis(canonical_basis(others)), 0
+        else:
+            i += 1
     weak = []
     res.ratios = []
     for i, m in enumerate(res.basis):

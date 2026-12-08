@@ -360,6 +360,21 @@ SolveResult solve_constraints(const std::vector<uint64_t>& constraints_in,
     }
     found = canonical_basis(found);
     res.basis = min_weight_basis(found);
+    // Re-test each vector on the pairs satisfying all the others: address bits coupled by the
+    // populated physical range would otherwise pass the test above as masks
+    for (size_t i = 0; i < res.basis.size() && res.basis.size() > 1;) {
+        std::vector<uint64_t> others(res.basis), cf, rf;
+        others.erase(others.begin() + i);
+        for (uint64_t d : constraints) if (same_class(d, others)) cf.push_back(d);
+        for (uint64_t d : reference_all) if (same_class(d, others)) rf.push_back(d);
+        MaskStat st;
+        if (rf.size() >= 200 && cf.size() >= 30 && !coset_test(res.basis[i], {}, cf, rf, params, st)) {
+            res.basis = min_weight_basis(canonical_basis(others));
+            i = 0;
+        } else {
+            ++i;
+        }
+    }
 
     // Final statistics on the original data, each vector against the others
     std::vector<std::string> weak;

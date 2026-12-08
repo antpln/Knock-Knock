@@ -258,9 +258,9 @@ bool verify_on_hardware(const Buffer& buf, const Pagemap& pm, const Timer& timer
     const size_t n = masks.size();
     std::vector<size_t> pairs(n + 2, 0), conf(n + 2, 0);
     for (size_t t = 0; t < trials; ++t) {
-        const Line& a = pool[rng() % pool.size()];
-        const uint32_t ba = bank_id(a.p, masks);
         for (size_t cls = 0; cls < n + 2; ++cls) {
+            const Line& a = pool[rng() % pool.size()];  // reusing an anchor back to back skews latency
+            const uint32_t ba = bank_id(a.p, masks);
             const Line* b = nullptr;
             for (int tries = 0; tries < 400000 && !b; ++tries) {
                 const Line& c = pool[rng() % pool.size()];
