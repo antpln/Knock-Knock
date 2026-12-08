@@ -141,6 +141,9 @@ private:
     size_t rank_ = 0;
 };
 
+// A bank mask must have even parity on at least this fraction of the conflict differences
+static const double kMinEvenFraction = 0.97;
+
 // --------------------
 // Candidate containers
 struct CandidateMask {
@@ -402,6 +405,23 @@ static bool compute_bank_masks_from_conflicts(const std::vector<uint64_t>& confl
         return false;
     }
 
+    // Keep only candidates that hold on all conflict rows: masks that merely fit a small
+    // subsample, or hinge on a rarely set address bit, do not. Tolerates misclassified rows.
+    ordered.erase(std::remove_if(ordered.begin(), ordered.end(),
+                      [&](const CandidateMask& c) {
+                          size_t even = 0;
+                          for (uint64_t row : conflict_masks) {
+                              if ((popcount64(row & c.value) & 1) == 0) ++even;
+                          }
+                          return even < kMinEvenFraction * conflict_masks.size();
+                      }),
+                  ordered.end());
+    if (ordered.empty()) {
+        printf("[ ERROR] - No candidate mask holds on at least %.0f%% of the conflict rows.\n",
+               kMinEvenFraction * 100.0);
+        return false;
+    }
+
     std::sort(ordered.begin(), ordered.end(),
               [](const CandidateMask& a, const CandidateMask& b) {
                   if (a.frequency != b.frequency) return a.frequency > b.frequency;
@@ -621,6 +641,7 @@ void FullAnalysis::run() {
     detect_threshold();
     find_bank_masks();
     find_row_masks();
+    verify_bank_masks();
     printf("[ LOG ] - Full analysis complete.\n");
 }
 
@@ -646,6 +667,20 @@ void FullAnalysis::free_memory() {
     }
 }
 
+// Rounds per median when timing relative to a row-hit reference
+static const size_t kRelativeRounds = 7;
+
+/**
+ * Latency of accessing p2 right after p1, either absolute or (relative timing) as the excess
+ * over a row-hit reference, which stays meaningful when the absolute latency drifts.
+ */
+uint64_t FullAnalysis::measure_pair(void* p1, void* p2) const {
+    if (!config_.relative_timing) {
+        return measure_one_block_access_time(p1, p2);
+    }
+    return time_excess((volatile char*)p1, (volatile char*)p2, kRelativeRounds, confirm_above_);
+}
+
 std::vector<uint64_t> FullAnalysis::measure_random_latencies(size_t num_pairs) {
     std::vector<uint64_t> latencies;
     latencies.reserve(num_pairs);
@@ -658,7 +693,7 @@ std::vector<uint64_t> FullAnalysis::measure_random_latencies(size_t num_pairs) {
         void* p1 = (char*)mem_region_ + (dist(gen) & ~0x3f);
         void* p2 = (char*)mem_region_ + (dist(gen) & ~0x3f);
 
-        uint64_t time = measure_one_block_access_time(p1, p2);
+        uint64_t time = measure_pair(p1, p2);
         latencies.push_back(time);
 
         if (delay_us_ > 0) {
@@ -715,7 +750,7 @@ bool FullAnalysis::collect_same_bank_samples(size_t target_pairs,
             void* p1 = (char*)mem_region_ + (dist(gen) & ~0x3f);
             void* p2 = (char*)mem_region_ + (dist(gen) & ~0x3f);
 
-            uint64_t time = measure_one_block_access_time(p1, p2);
+            uint64_t time = measure_pair(p1, p2);
             ++attempts;
 
             if (delay_us_ > 0) {
@@ -797,20 +832,51 @@ void FullAnalysis::detect_threshold() {
     // Check if manual threshold is specified
     if (config_.manual_threshold > 0) {
         threshold_ = config_.manual_threshold;
+        if (config_.relative_timing) confirm_above_ = threshold_;
         printf("[ LOG ] - Using manual threshold: %lu cycles (auto-detection skipped)\n", threshold_);
         return;
     }
 
+    // Collect samples and detect; if the quality check fails, try the other heuristic on the
+    // same samples, then re-collect with twice as many samples (up to threshold_attempts).
+    std::vector<uint64_t> latencies;
+    ThresholdDetectionResult detection;
+    ThresholdMethod used_method = config_.threshold_method;
     size_t num_samples = config_.threshold_samples;
-    printf("[ LOG ] - Collecting %zu latency samples for threshold detection...\n", num_samples);
+    const size_t max_attempts = std::max<size_t>(1, config_.threshold_attempts);
 
-    std::vector<uint64_t> latencies = measure_random_latencies(num_samples);
-    std::sort(latencies.begin(), latencies.end());
+    for (size_t attempt = 1; attempt <= max_attempts; ++attempt) {
+        printf("[ LOG ] - Collecting %zu latency samples for threshold detection (attempt %zu/%zu)...\n",
+               num_samples, attempt, max_attempts);
 
-    if (latencies.empty()) {
-        printf("[ERROR] - Threshold detection aborted: no latency samples recorded.\n");
-        exit(EXIT_FAILURE);
+        std::vector<uint64_t> samples = measure_random_latencies(num_samples);
+        std::sort(samples.begin(), samples.end());
+        if (samples.empty()) {
+            printf("[ERROR] - Threshold detection aborted: no latency samples recorded.\n");
+            exit(EXIT_FAILURE);
+        }
+
+        ThresholdMethod method = config_.threshold_method;
+        ThresholdDetectionResult candidate = detect_latency_threshold_auto(samples, config_.threshold_method, &method);
+        if (method != config_.threshold_method) {
+            printf("[ LOG ] - Preferred method failed the quality check; the other method gave a better result.\n");
+        }
+
+        // Keep the best attempt so far (a valid one always wins)
+        const bool better = latencies.empty() || candidate.threshold_valid
+                            || (!detection.threshold_valid && candidate.confidence > detection.confidence);
+        if (better) {
+            latencies.swap(samples);
+            detection = candidate;
+            used_method = method;
+        }
+        if (detection.threshold_valid) break;
+
+        printf("[WARN ] - Attempt %zu: %s\n", attempt, candidate.fallback_reason.c_str());
+        num_samples *= 2;
     }
+    printf("[ LOG ] - Threshold method used: %s\n",
+           used_method == ThresholdMethod::Foot ? "foot" : "legacy");
 
     FILE* lat_file = fopen("latencies.dat", "w");
     if (lat_file) {
@@ -820,8 +886,6 @@ void FullAnalysis::detect_threshold() {
         fclose(lat_file);
         printf("[ LOG ] - Saved raw latency samples to latencies.dat\n");
     }
-
-    auto detection = detect_latency_threshold(latencies);
 
     // Save raw histogram (unsmoothed)
     if (!detection.histogram.empty()) {
@@ -941,6 +1005,8 @@ void FullAnalysis::detect_threshold() {
     printf("[ LOG ] - Threshold confidence score: %.2f\n", detection.confidence);
 
     threshold_ = auto_threshold;
+    if (config_.relative_timing) confirm_above_ = threshold_;
+
     printf("[ LOG ] - Final threshold set to %lu cycles\n", threshold_);
 }
 
@@ -982,7 +1048,7 @@ void FullAnalysis::find_bank_masks() {
             void* p1 = (char*)mem_region_ + (dist(gen) & ~0x3f);
             void* p2 = (char*)mem_region_ + (dist(gen) & ~0x3f);
 
-            uint64_t time = measure_one_block_access_time(p1, p2);
+            uint64_t time = measure_pair(p1, p2);
             ++total_measurements;
 
             if (delay_us_ > 0) {
@@ -1237,6 +1303,18 @@ void FullAnalysis::find_row_masks() {
             printf("%d%s", bits[j], (j + 1 == bits.size()) ? "\n" : ", ");
         }
     }
+}
+
+void FullAnalysis::verify_bank_masks() {
+    if (bank_mask_values_.empty()) {
+        return;
+    }
+    printf("[ LOG ] - Step 4: Predicting conflicts from the bank masks on fresh pairs\n");
+    if (!config_.relative_timing) {
+        printf("[ LOG ] - Skipped: the prediction test times pairs relative to a reference (use --relative).\n");
+        return;
+    }
+    verify_masks(bank_mask_values_, kRelativeRounds, (char*)mem_region_, mem_size_, threshold_);
 }
 
 void FullAnalysis::evaluate_bank_masks() const {

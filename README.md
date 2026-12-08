@@ -4,11 +4,13 @@
 *Automated DRAM address mapping reverse engineering for x86_64, ARMv8, and POWER9/10.*
 Preprint available at https://arxiv.org/abs/2509.19568
 
+The version that accompanied the publication is commit [`d54f6c0`](https://github.com/antpln/Knock-Knock/tree/d54f6c03d4ba65c60b6f1390d786c12706a9a071).
+
 ## Overview
 
 Knock-Knock provides two workflows for DRAM reverse engineering:
 
-1. **Automatic Pipeline** (`main --full-analysis`): Complete C++ implementation that automatically detects thresholds, discovers bank masks, and derives row masks in one run. (Disclaimer : the automatic threshold detection might not always be accurate. In case of issues, please double-check by using plot_histogram.py)
+1. **Automatic Pipeline** (`main`): C++ implementation that times random pairs, chooses the conflict threshold by held-out validation, solves the bank masks, verifies them on freshly timed pairs, and solves the row masks. It ends with a summary and an exit code.
 
 2. **Manual Pipeline** (`main --timing` + `full_analysis.py`): Two-stage process where C++ collects timing data, then Python performs offline analysis with full control over parameters.
 
@@ -18,13 +20,15 @@ Knock-Knock provides two workflows for DRAM reverse engineering:
 - Timing-based row buffer conflict detection
 - GF(2) nullspace analysis for mask discovery
 - Minimal-weight basis optimization
-- Automated threshold detection using histogram analysis
+- Threshold selection by held-out validation of the recovered masks
+- Majority vote over small subsamples to tolerate mislabelled pairs
 
 ## Installation
 
 ### 1. Build
 ```bash
 make
+make test    # optional: unit tests
 ```
 This produces `main` (automatic pipeline) and supporting components.
 
@@ -41,7 +45,7 @@ sudo ./load-module
 source venv/bin/activate
 
 # Or install manually:
-pip3 install numpy pandas matplotlib galois scipy
+pip3 install numpy pandas matplotlib
 python3 check_python_deps.py
 ```
 
@@ -49,7 +53,7 @@ python3 check_python_deps.py
 
 ## Workflow 1: Automatic Pipeline (Recommended)
 
-The automatic pipeline runs all three stages in C++ with a single command. It performs threshold detection, bank mask inference, and row mask derivation automatically.
+The automatic pipeline runs all stages in C++ with a single command: it chooses the threshold, solves the bank masks, verifies them, and derives the row masks.
 
 ### Basic Usage
 ```bash
@@ -60,46 +64,50 @@ This runs the complete analysis using 50% of system memory.
 
 ### Pipeline Stages
 
-**Stage 1: Threshold Detection**
-- Collects random memory access latencies
-- Builds histogram and applies smoothing
-- Uses "Find the Bump's Left Foot" heuristic to separate hits from conflicts
-- Outputs: `latencies.dat`, `smoothed_histogram.dat`, `analysis_points.dat`
+| Stage | What it does | Failure exit code |
+|---|---|---|
+| 1. environment | allocates the buffer and checks that `/proc/self/pagemap` exposes physical frame numbers | 10 |
+| 2. collection | times `--pairs` random cache-line pairs and records physical addresses and latencies | |
+| 3. banks | chooses the conflict threshold and solves the bank masks | 20 |
+| 4. verification | builds fresh pairs from the masks alone and times them: predicted same-bank pairs must conflict, pairs differing in a single mask must not | 30 |
+| 5. rows | builds same-bank pairs inside physically contiguous blocks and solves the row masks over the bits those blocks cover | reported, not fatal |
 
-**Stage 2: Bank Mask Discovery**
-- Collects conflict samples (same-bank pairs)
-- Performs GF(2) nullspace analysis with subsampling
-- Finds minimal-weight basis of candidate masks
-- Evaluates accuracy with confusion matrix
+Exit code 0 means the bank masks were recovered **and** passed verification. Exit code 1 is a usage error.
 
-**Stage 3: Row Mask Derivation**
-- Collects same-bank pairs with known timing behavior
-- Applies invariance filtering (bits constant in hits, varying in conflicts)
-- Derives row masks from bank mask nullspace
-- Validates against collected samples
+The bank stage follows the paper: each conflict pair gives a constraint `D_i . M^T = 0` and the masks span the null space over GF(2) (Sec. 5), with mislabelled pairs handled by solving many subsamples and voting (Sec. 7.3). A candidate is kept only if conflicts violate it much less often than other pairs do. Bits that differ in too few pairs are reported as unresolved instead of being turned into masks. The threshold is the one whose masks best separate conflicts on held-out pairs.
 
 ### Automatic Pipeline Parameters
 
 #### Memory Configuration
-- `-m <MB>`: Memory size in megabytes (default: 25600 MB / 25 GB)
+- `-m <MB>`: Memory size in megabytes (default: 25% of RAM, at most 8 GiB)
 - `-p <percent>`: Portion of system DRAM to allocate (overrides `-m`)
 - `-d, --delay <us>`: Inter-pair delay in microseconds to avoid tFAW violations (default: 0)
+
+#### Collection Options
+- `--pairs <n>`: Random pairs timed for the bank stage (default: 1000000)
+- `--repeat <n>`: Median of n back-to-back timings per pair (default: 1)
+- `--relative`: Time each pair as the excess over a row-hit reference measured just before and after it. Use it when absolute latency drifts over time or when verification fails
+- `--parallel`: Time both loads of a pair back to back instead of as a dependent chain, for controllers that close a row once nothing else is queued for it. Use with `--repeat`
+- `--seed <n>`: Make sampling and solving reproducible (the seed is always printed)
+- `--save <prefix>`: Write `<prefix>.banks.csv` and `<prefix>.rows.csv`
+- `-c, --cpu <id>`: Pin to this core (default: 3, else the first allowed)
 
 #### Stage 1: Threshold Detection Options
 - `--threshold <cycles>`: Manually set threshold, skip auto-detection (default: auto)
   - Example: `--threshold 260`
 - `--threshold-samples <n>`: Samples for histogram (default: 100000)
   - Example: `--threshold-samples 200000`
+- `--threshold-method <legacy|foot>`: Preferred heuristic; the other is tried if it fails (default: legacy)
 
 #### Stage 2: Bank Mask Detection Options
 - `--bank-conflicts <n>`: Target conflict samples (default: 5000)
 - `--bank-measurements <n>`: Max measurements (default: 3000000)
-- `--bank-subsample <n>`: Subsample size for nullspace (default: 1000)
-- `--bank-rounds <n>`: Subsampling iterations (default: 35)
+- `--bank-subsample <n>`: Subsample size for nullspace (default: informative bits + 10)
+- `--bank-rounds <n>`: Subsampling iterations (default: 400)
 - `--bank-attempts <n>`: Max retry attempts (default: 3)
 
 #### Stage 3: Row Mask Detection Options
-- `--row-pairs <n>`: Target same-bank pairs (default: 8000)
+- `--row-pairs <n>`: Target same-bank pairs (default: 30000)
 - `--row-min-hits <n>`: Minimum hit samples (default: 1000)
 - `--row-min-conflicts <n>`: Minimum conflict samples (default: 1000)
 - `--row-max-attempts <n>`: Max sampling attempts (default: 2400000)
@@ -108,6 +116,10 @@ This runs the complete analysis using 50% of system memory.
 - `-v`: Verbose output
 - `-d, --delay <us>`: Delay between measurements (µs) for tFAW mitigation (default: 0)
 - `--force-multiple-rounds`: Force multiple rounds for validation
+- `--skip-rows`: Skip the row stage
+- `--verify-trials <n>`: Anchors timed in the verification stage (default: 400)
+- `--verify-masks <m,m,...>`: Time pairs predicted by the given masks (needs `--threshold` and `--relative`)
+- `--legacy-analysis`: Run the original analysis instead of the pipeline
 
 ### Examples
 
@@ -146,6 +158,15 @@ sudo ./main --full-analysis -p 50 --delay 10
 - `analysis_points.dat`: Auto-detected threshold, peaks, confidence score
 - `threshold_analysis_summary.txt`: Detailed threshold detection report
 
+These four files come from `--legacy-analysis`. The pipeline writes `<prefix>.banks.csv` and `<prefix>.rows.csv` with `--save`.
+
+### Offline Replay
+```bash
+sudo ./main -m 4096 --save run1
+./main --replay run1.banks.csv --replay-rows run1.rows.csv    # no root needed
+python3 full_analysis.py run1.banks.csv --rows run1.rows.csv  # same method in Python
+```
+
 ---
 
 ## Workflow 2: Manual Pipeline (Python Analytics)
@@ -181,38 +202,23 @@ Systematically flips bits in physical addresses to probe bank mapping functions.
 python3 full_analysis.py data/<hostname>_<mem>.csv --thresh <value> [options]
 ```
 
-#### Required Parameter
-- `--thresh <cycles>`: Latency threshold separating hits from conflicts
-  - Determine this by examining the timing distribution
-  - Typical values: 150-300 cycles depending on system
-
 #### Analysis Parameters
-- `--subsample <n>`: Subsample size for GF(2) nullspace (default: 1000)
-  - Controls memory usage and convergence speed
-  - Larger = slower but potentially more accurate
-  
-- `--repeat <n>`: Number of subsampling rounds (default: 50)
-  - More rounds = better mask frequency statistics
-  - Increase for difficult systems (60-100)
-
-- `--sensitivity <float>`: Sensitivity for row bit analysis (default: 0.05)
-  - Range: 0.0 to 1.0
-  - Lower = stricter filtering
-
-- `--limit <n>`: Limit pairs processed (for testing)
-  - Useful for quick validation runs
-
-- `--verbose, -v`: Detailed progress output
+- `--thresh <cycles>`: Fix the conflict threshold (default: chosen by held-out validation)
+- `--rows <file>`: Row dataset (`<prefix>.rows.csv`) to solve the row masks
+- `--subsample <n>`: Rows per subsample (default: informative bits + 10)
+- `--rounds <n>`, `--repeat <n>`: Number of subsamples (default: 400)
+- `--seed <n>`: Seed for the solver (default: 1)
+- `--limit <n>`: Use only the first n pairs (for quick tests)
+- `--plot <png>`: Save the latency histogram with the chosen threshold
 
 #### Python Pipeline Output
-The script performs:
-1. **Data loading** with consistency filtering
-2. **Binary difference matrix** construction
-3. **GF(2) nullspace analysis** with subsampling
-4. **Minimal-weight basis** optimization
-5. **Accuracy evaluation** (precision, recall, F1 score)
-6. **Bank-separated timing** analysis
-7. **Row buffer analysis** with invariant detection
+The script uses `kk_solver.py`, the Python counterpart of `src/solver.cpp`. It performs:
+1. **Data loading**, merging repeated pairs into their median
+2. **Threshold selection** by held-out validation
+3. **GF(2) nullspace analysis** with subsampling and voting
+4. **Minimal-weight basis** extraction
+5. **Held-out evaluation** of the recovered masks
+6. **Row mask derivation** when a row dataset is given
 
 ### Visualization
 
@@ -234,6 +240,15 @@ a1,a2,elapsed_cycles,v_a1,v_a2
 - `a1`, `a2`: Physical addresses (hex)
 - `elapsed_cycles`: Access latency in CPU cycles
 - `v_a1`, `v_a2`: Virtual addresses (hex)
+
+---
+
+## Testing
+
+```bash
+make test             # GF(2) routines, threshold, mask and solver tests
+tools/diff_test.sh 3  # C++ and Python solvers agree with the ground truth on synthetic datasets
+```
 
 ---
 
@@ -276,6 +291,14 @@ a1,a2,elapsed_cycles,v_a1,v_a2
 - Manual threshold: `--threshold <value>`
 - More samples: `--threshold-samples 200000`
 - Visualize distribution: `python3 plot_histogram.py`
+
+### Reading the Summary
+
+- **exit 10, environment**: run as root on the host. Root inside a container, or under a kernel lockdown policy, may not get physical frame numbers from pagemap
+- **exit 20, banks**: no threshold gave masks that separate conflicts on held-out pairs. Check the sweep table; try `--relative` or `--parallel`, more `--pairs`, or `--repeat`
+- **exit 30, verification**: the masks fit the recorded data but freshly timed pairs disagree. The table names the mask whose single-mask pairs still conflict
+- **Unresolved bits**: a bit that rarely differs (top of the physical range, small buffer) cannot be assigned. Use a larger buffer or more pairs
+- **Rows not recovered**: needs physically contiguous memory; check that transparent huge pages are enabled
 
 ### Manual Pipeline
 

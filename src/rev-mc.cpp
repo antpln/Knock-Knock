@@ -18,6 +18,7 @@
 
 #include <vector>
 #include <algorithm>
+#include <random>
 
 #include "rev-mc.h"
 
@@ -40,8 +41,51 @@ static inline uint64_t read_pmccntr(void)
 
 
 
+bool g_parallel_timing = false;
+
+#ifdef __powerpc64__
+static uint64_t measure_pair_parallel(volatile void*, volatile void*)
+{
+    fprintf(stderr, "--parallel is not supported on POWER\n");
+    exit(EXIT_FAILURE);
+}
+#else
+static inline uint64_t cycles(void)
+{
+#ifdef __aarch64__
+    return read_pmccntr();
+#else
+    return rdtsc();
+#endif
+}
+
+/**
+ * Times p1 and p2 together as two independent back-to-back loads (--parallel). A controller that closes
+ * a row once no request for it is queued never shows a conflict on a dependent
+ * p1 -> p2 chain, but does when p2 is already queued while p1 is served.
+ */
+static uint64_t measure_pair_parallel(volatile void* p1, volatile void* p2)
+{
+    asm volatile("" ::"r"(*(volatile char *)p1), "r"(*(volatile char *)p2));  // warm the TLB
+    clflush(p1);
+    clflush(p2);
+    mfence();
+    lfence();
+    uint64_t t0 = cycles();
+    char a = *(volatile char *)p1;
+    char b = *(volatile char *)p2;
+    asm volatile("" ::"r"(a), "r"(b));
+    mfence();
+    lfence();
+    return cycles() - t0;
+}
+#endif
+
 uint64_t measure_one_block_access_time(volatile void* p1, volatile void* p2)
 {
+    if (g_parallel_timing)
+        return measure_pair_parallel(p1, p2);
+
     uint64_t t0, t1;
     
     #if defined(__aarch64__)
@@ -73,7 +117,6 @@ uint64_t measure_one_block_access_time(volatile void* p1, volatile void* p2)
         : "r"(p2), "r"(val)
         : "memory");
     volatile void *safe_p2 = (void *)safe_ptr;
-    assert(safe_p2 == p2 && "safe_p2 should equal p2 (dependency transformation failed!)");
 
     asm volatile("NOP; NOP; NOP; NOP; NOP; NOP; NOP; NOP; NOP; NOP");
 
@@ -122,17 +165,36 @@ uint64_t measure_one_block_access_time(volatile void* p1, volatile void* p2)
 
     return t1 - t0;
 
+    #elif defined(__riscv)
+    // Touch both lines first: small TLBs would otherwise miss on nearly every random pair, and
+    // the page walk reads memory between the timed accesses. The flushes before the touch cache
+    // the physical addresses, so the system call this may take happens before the touch.
+    clflush(p1);
+    clflush(p2);
+    (void)*(volatile char *)p1;
+    (void)*(volatile char *)p2;
+    clflush(p1);
+    clflush(p2);
+    mfence();
+    (void)*(volatile char *)p1;
+    mfence();
+    t0 = rdtsc();
+    (void)*(volatile char *)p2;
+    mfence();
+    t1 = rdtsc();
+    return t1 - t0;
+
     #else // Default to x86
     asm volatile("clflush (%0)" ::"r"(p1));
     asm volatile("clflush (%0)" ::"r"(p2));
     asm volatile("mfence"); // Ensure all cache flushes are complete
     asm volatile("lfence");
     
-    volatile char val = *(volatile char *)p1;
+    (void)*(volatile char *)p1;
     asm volatile("mfence"); // Ensure the load is complete before timing
     asm volatile("lfence");
     t0 = rdtsc(); // Time start
-    val = *(volatile char *)p2;
+    (void)*(volatile char *)p2;
     asm volatile("mfence"); // Ensure the load is complete before timing
     asm volatile("lfence");
     t1 = rdtscp(); // Time end with serialization
@@ -186,15 +248,11 @@ uint64_t time_tuple(volatile char *a1, volatile char *a2, size_t rounds)
  */
 char *get_rnd_addr(char *base, size_t m_size)
 {
-    uint64_t random_offset = rand() % m_size;
+    // rand() only yields 31 bits, which would never reach high offsets of large buffers
+    static std::mt19937_64 rng{std::random_device{}()};
+    uint64_t random_offset = std::uniform_int_distribution<uint64_t>(0, m_size - 1)(rng);
 
-    // Ensure the resulting address does not exceed base + m_size
-    if ((uint64_t)base + random_offset >= (uint64_t)base + m_size)
-    {
-        random_offset = m_size - 1; // Clamp to last byte
-    }
-
-    return (char *)((uint64_t)base + random_offset);
+    return base + random_offset;
 }
 
 /**
@@ -236,22 +294,35 @@ uint64_t get_pfn(uint64_t entry)
  */
 uint64_t get_phys_addr(uint64_t v_addr)
 {
+    static int fd = -1;
+    if (fd < 0) {
+        fd = open("/proc/self/pagemap", O_RDONLY);
+        if (fd < 0) {
+            perror("[ERROR] open /proc/self/pagemap");
+            exit(EXIT_FAILURE);
+        }
+    }
+
     uint64_t entry;
-    long page_sz   = sysconf(_SC_PAGESIZE);          /* 4096 or 65536   */
-    int  page_shift = __builtin_ctzl(page_sz);       /* 12 or 16        */
+    long page_sz    = sysconf(_SC_PAGESIZE);          /* 4096 or 65536   */
+    int  page_shift = __builtin_ctzl(page_sz);        /* 12 or 16        */
 
-    uint64_t offset = (v_addr >> page_shift) * 8;    /* correct seek    */
+    uint64_t offset = (v_addr >> page_shift) * 8;     /* correct seek    */
 
-    int fd = open("/proc/self/pagemap", O_RDONLY);
-    assert(fd >= 0);
+    if (pread(fd, &entry, sizeof(entry), offset) != (ssize_t)sizeof(entry)) {
+        perror("[ERROR] pagemap read");
+        exit(EXIT_FAILURE);
+    }
+    if (!(entry & (1ULL << 63))) {
+        fprintf(stderr, "[ERROR] page for VA 0x%lx is not present\n", v_addr);
+        exit(EXIT_FAILURE);
+    }
 
-    ssize_t n = pread(fd, &entry, sizeof(entry), offset);
-    close(fd);
-    assert(n == 8);
-    assert(entry & (1ULL << 63));                    /* page present    */
-
-    uint64_t pfn = entry & ((1ULL<<55) - 1);         /* bits 0-54       */
-    assert(pfn != 0 && "need CAP_SYS_ADMIN or root");/* may still trip  */
+    uint64_t pfn = entry & ((1ULL << 55) - 1);        /* bits 0-54       */
+    if (pfn == 0) {
+        fprintf(stderr, "[ERROR] pagemap returned PFN 0 (need root / CAP_SYS_ADMIN)\n");
+        exit(EXIT_FAILURE);
+    }
 
     return (pfn << page_shift) | (v_addr & (page_sz - 1));
 }
@@ -343,35 +414,34 @@ void timing_measurement(size_t rounds, size_t m_size, char *o_file, uint64_t fla
     };
 
     // Allocate the memory buffer with scattered physical pages
-    alloc_buffer(&mem);
+    if (alloc_buffer(&mem) != 0) {
+        fprintf(stderr, "[ERROR] - Buffer allocation failed.\n");
+        exit(1);
+    }
 
-    // Generate initial random address for baseline measurements
-    char *rnd_addr = get_rnd_addr(mem.buffer, mem.size);
-    addr_tuple tp = gen_addr_tuple(rnd_addr);
-
-    // Main measurement loop
+    // Each outer iteration draws a fresh anchor and 50 partners. The 10 repeats of a pair are
+    // spread over 10 passes through the partners, so they are spaced in time and a burst of
+    // misreads cannot make all of them agree.
     for (size_t i = 0; i < measurements; i++)
     {
-        char *rnd_addr = get_rnd_addr(mem.buffer, mem.size);
-        
-        // Perform multiple sub-measurements for each main measurement
-        for (int j = 0; j < 50; j++)
+        addr_tuple tp = gen_addr_tuple(get_rnd_addr(mem.buffer, mem.size));
+        addr_tuple partners[50];
+        for (int j = 0; j < 50; j++) {
+            partners[j] = gen_addr_tuple(get_rnd_addr(mem.buffer, mem.size));
+        }
+        for (int k = 0; k < 10; k++)
         {
-            uint64_t time = 0;
-            char *rnd_addr2 = get_rnd_addr(mem.buffer, mem.size);
-            addr_tuple tmp = gen_addr_tuple(rnd_addr2);
-            
-            // Take 10 timing samples and record each one
-            for (int k = 0; k < 10; k++)
+            for (int j = 0; j < 50; j++)
             {
-                time = time_tuple((volatile char *)tmp.v_addr, (volatile char *)tp.v_addr, rounds);
+                const addr_tuple &tmp = partners[j];
+                const uint64_t time = time_tuple((volatile char *)tmp.v_addr, (volatile char *)tp.v_addr, rounds);
                 // Log: physical addr1, physical addr2, timing, virtual addr1, virtual addr2
-                fprintf(log_file, "%lx,%lx,%ld, %lx, %lx\n", 
-                        (uint64_t)tp.p_addr, (uint64_t)tmp.p_addr, time, 
+                fprintf(log_file, "%lx,%lx,%ld, %lx, %lx\n",
+                        (uint64_t)tp.p_addr, (uint64_t)tmp.p_addr, time,
                         (uint64_t)tp.v_addr, (uint64_t)tmp.v_addr);
             }
         }
-        
+
         // Progress reporting every 100 measurements
         if (i % 100 == 0)
         {
@@ -471,7 +541,10 @@ void mapping_bitflip_probe(size_t m_size, size_t rounds, size_t flags, int num_a
         .size = m_size,
         .flags = flags,
     };
-    alloc_buffer(&mem);
+    if (alloc_buffer(&mem) != 0) {
+        fprintf(stderr, "[ERROR] - Buffer allocation failed.\n");
+        exit(1);
+    }
 
     // Build PFN-to-VA mapping table for address translation
     size_t pfn_map_size;
@@ -487,6 +560,8 @@ void mapping_bitflip_probe(size_t m_size, size_t rounds, size_t flags, int num_a
     // Define candidate bank bits to test (covering typical DRAM address ranges)
     const int bank_bits[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43};
     const int n_bank_bits = sizeof(bank_bits)/sizeof(bank_bits[0]);
+    const int n_probe_bits = 33; // only the first 33 candidates (bits 1..33) are probed
+    assert(n_probe_bits <= n_bank_bits);
 
     // Test each anchor address
     for (int a_idx = 0; a_idx < num_anchors; a_idx++) {
@@ -496,7 +571,7 @@ void mapping_bitflip_probe(size_t m_size, size_t rounds, size_t flags, int num_a
         printf("[anchor %d/%d] VA=%p PA=0x%lx\n", a_idx+1, num_anchors, anchor_va, anchor_pa);
 
         // Step 2: test single-bit flips and bit-10 combinations.
-        for (int b = 0; b < 33; b++) {
+        for (int b = 0; b < n_probe_bits; b++) {
             int i = bank_bits[b];
             
             // Single bit flip test
@@ -527,7 +602,7 @@ void mapping_bitflip_probe(size_t m_size, size_t rounds, size_t flags, int num_a
         }
 
         // Step 3: test two-bit flips and bit-10 combinations.
-        for (int bi = 0; bi < 33; bi++) {
+        for (int bi = 0; bi < n_probe_bits; bi++) {
             for (int bj = 0; bj < bi; bj++) {
                 // Two-bit flip pattern
                 uint64_t delta = (1UL << bank_bits[bi]) ^ (1UL << bank_bits[bj]);
@@ -566,4 +641,111 @@ void mapping_bitflip_probe(size_t m_size, size_t rounds, size_t flags, int num_a
     fclose(log_file);
     free_buffer(&mem);
     printf("Bank-probing complete. Data saved to %s\n", log_file_name);
+}
+
+
+/**
+ * @brief Busy-waits for the given number of microseconds
+ *
+ * Sleeping would let the core drop to a low-power state and skew the next measurement.
+ */
+static void spin_us(long us)
+{
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    do {
+        clock_gettime(CLOCK_MONOTONIC, &now);
+    } while ((now.tv_sec - start.tv_sec) * 1000000L + (now.tv_nsec - start.tv_nsec) / 1000L < us);
+}
+
+#define CONFIRM_REPEATS 3     // Extra measurements of a suspected conflict
+#define CONFIRM_GAP_US  300   // Spacing between them
+
+uint64_t time_excess(volatile char *a1, volatile char *a2, size_t rounds, uint64_t confirm_above)
+{
+    // a2 ^ 64 is the neighbouring cache line, in the same DRAM row as a2
+    volatile char *neighbour = (volatile char *)((uintptr_t)a2 ^ 64);
+
+    auto excess_once = [&]() {
+        const uint64_t ref_before = time_tuple(neighbour, a2, rounds);
+        const uint64_t pair = time_tuple(a1, a2, rounds);
+        const uint64_t ref_after = time_tuple(neighbour, a2, rounds);
+        const double ref = (ref_before + ref_after) / 2.0;
+        return pair > ref ? (uint64_t)(pair - ref + 0.5) : (uint64_t)0;
+    };
+
+    uint64_t samples[CONFIRM_REPEATS + 1];
+    samples[0] = excess_once();
+    if (confirm_above == 0 || samples[0] <= confirm_above) {
+        return samples[0];
+    }
+
+    // Misreads come in bursts of about a millisecond, genuine conflicts persist
+    for (int i = 1; i <= CONFIRM_REPEATS; i++) {
+        spin_us(CONFIRM_GAP_US);
+        samples[i] = excess_once();
+    }
+    std::sort(samples, samples + CONFIRM_REPEATS + 1);
+    return samples[1];
+}
+
+#define VERIFY_MIN_SAME_RATE   0.8    // Predicted same-bank pairs that must conflict
+#define VERIFY_MAX_OTHER_RATE  0.05   // Other pairs that may conflict
+
+bool verify_masks(const std::vector<uint64_t> &masks, size_t rounds, char *buffer, size_t size,
+                  uint64_t threshold, size_t trials)
+{
+    // Random cache lines and the bank each mask set predicts for them
+    struct Line { char *v; uint32_t bank; };
+    std::vector<Line> pool;
+    for (size_t i = 0; i < 400000; i++) {
+        char *v = (char *)((uintptr_t)get_rnd_addr(buffer, size) & ~(uintptr_t)63);
+        const uint64_t p = virt_to_phys((uint64_t)v);
+        if (p == 0) continue;
+        uint32_t bank = 0;
+        for (size_t m = 0; m < masks.size(); m++) {
+            bank |= (uint32_t)__builtin_parityll(p & masks[m]) << m;
+        }
+        pool.push_back({v, bank});
+    }
+    printf("[ LOG ] - Pool of %zu addresses, %zu masks (%zu predicted banks).\n",
+           pool.size(), masks.size(), (size_t)1 << masks.size());
+
+    // Classes: 0 = same bank, 1..n = differs in mask i-1 only, n+1 = any other bank
+    const size_t n = masks.size();
+    std::mt19937_64 rng{std::random_device{}()};
+    std::vector<size_t> pairs(n + 2, 0), conflicts(n + 2, 0);
+    for (size_t t = 0; t < trials; t++) {
+        const Line &first = pool[rng() % pool.size()];
+        for (size_t cls = 0; cls < n + 2; cls++) {
+            const Line *second = NULL;
+            for (int tries = 0; tries < 200000 && second == NULL; tries++) {
+                const Line &cand = pool[rng() % pool.size()];
+                const uint32_t diff = first.bank ^ cand.bank;
+                const bool match = cls == 0 ? diff == 0 : (cls <= n ? diff == (1u << (cls - 1)) : diff != 0);
+                if (match && cand.v != first.v) second = &cand;
+            }
+            if (second == NULL) continue;
+            pairs[cls]++;
+            if (time_excess(second->v, first.v, rounds, threshold) > threshold) conflicts[cls]++;
+        }
+    }
+
+    printf("\n%-28s %8s %10s %8s\n", "pair class", "pairs", "conflicts", "rate");
+    for (size_t cls = 0; cls < n + 2; cls++) {
+        char label[48];
+        if (cls == 0) snprintf(label, sizeof(label), "same bank");
+        else if (cls <= n) snprintf(label, sizeof(label), "differs in mask %zu only", cls - 1);
+        else snprintf(label, sizeof(label), "other bank");
+        printf("%-28s %8zu %10zu %7.1f%%\n", label, pairs[cls], conflicts[cls],
+               pairs[cls] ? 100.0 * conflicts[cls] / pairs[cls] : 0.0);
+    }
+
+    // The masks hold if same-bank pairs conflict and no other class does
+    bool passed = pairs[0] > 0 && conflicts[0] >= VERIFY_MIN_SAME_RATE * pairs[0];
+    for (size_t cls = 1; cls < n + 2; cls++) {
+        passed = passed && conflicts[cls] <= VERIFY_MAX_OTHER_RATE * pairs[cls];
+    }
+    printf("[ %s ] - Prediction test %s.\n", passed ? "LOG" : "WARN", passed ? "passed" : "failed");
+    return passed;
 }
