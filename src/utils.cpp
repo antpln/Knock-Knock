@@ -161,11 +161,14 @@ uint64_t virt_to_phys(uint64_t v_addr) {
 #if defined(__riscv)
 #include <dirent.h>
 #include <linux/perf_event.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <sys/syscall.h>
 #include <string>
 
 /*
- * Cache line eviction for RISC-V cores without Zicbom. SiFive-compatible cache controllers
+ * Cache line eviction on RISC-V. The standard cbo.flush (Zicbom) is used when the kernel lets
+ * user space execute it. Otherwise, SiFive-compatible cache controllers
  * ("*ccache*" in the device tree) flush the line holding a physical address written to their
  * Flush64 register (offset 0x200), inner caches included. The controller is mapped through
  * /dev/mem; physical addresses come from /proc/self/pagemap and are cached, because a system
@@ -174,6 +177,7 @@ uint64_t virt_to_phys(uint64_t v_addr) {
  * The first call also starts the cycle counter: with the SBI PMU it only runs, and is only
  * readable from user space, while a perf event for it is mapped (kernel.perf_user_access=1).
  */
+static bool g_use_cbo;
 static volatile uint64_t *g_ccache;
 static int g_pagemap = -1;
 static struct { uint64_t vpage, ppage; } *g_xlat;  // direct-mapped translation cache
@@ -207,6 +211,29 @@ static bool find_ccache(const std::string &dir, uint64_t &base, int depth) {
     return found;
 }
 
+static inline void cbo_flush(volatile void *p) {
+    asm volatile(".insn i 0x0f, 2, x0, %0, 2" ::"r"(p) : "memory");  // cbo.flush 0(p)
+}
+
+static sigjmp_buf g_cbo_jmp;
+static void on_cbo_sigill(int) { siglongjmp(g_cbo_jmp, 1); }
+
+// cbo.flush traps unless the core has Zicbom and the kernel enabled it for user space
+static bool cbo_flush_usable(void) {
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_cbo_sigill;
+    sigaction(SIGILL, &sa, &old);
+    volatile char probe = 0;
+    bool ok = false;
+    if (sigsetjmp(g_cbo_jmp, 1) == 0) {
+        cbo_flush(&probe);
+        ok = true;
+    }
+    sigaction(SIGILL, &old, NULL);
+    return ok;
+}
+
 static void riscv_init(void) {
     struct perf_event_attr attr;
     memset(&attr, 0, sizeof(attr));
@@ -221,6 +248,7 @@ static void riscv_init(void) {
         fprintf(stderr, "[ERROR] - cycle counter not readable from user space (needs kernel.perf_user_access=1)\n");
         exit(EXIT_FAILURE);
     }
+    if ((g_use_cbo = cbo_flush_usable())) return;
     uint64_t base = 0;
     const int fd = open("/dev/mem", O_RDWR | O_SYNC);
     void *m = MAP_FAILED;
@@ -229,14 +257,19 @@ static void riscv_init(void) {
     g_pagemap = open("/proc/self/pagemap", O_RDONLY);
     g_xlat = (decltype(g_xlat))calloc(XLAT_ENTRIES, sizeof(*g_xlat));
     if (m == MAP_FAILED || g_pagemap < 0 || !g_xlat) {
-        fprintf(stderr, "[ERROR] - cannot reach a SiFive-compatible cache controller through /dev/mem\n");
+        fprintf(stderr, "[ERROR] - no way to flush a cache line: cbo.flush (Zicbom) is not available to user space "
+                        "and no SiFive-compatible cache controller is reachable through /dev/mem\n");
         exit(EXIT_FAILURE);
     }
     g_ccache = (volatile uint64_t *)m;
 }
 
 void riscv_flush_line(volatile void *p) {
-    if (!g_ccache) riscv_init();
+    if (!g_use_cbo && !g_ccache) riscv_init();
+    if (g_use_cbo) {
+        cbo_flush(p);
+        return;
+    }
     const uint64_t va = (uint64_t)(uintptr_t)p, vpage = va >> 12;
     auto &t = g_xlat[vpage & (XLAT_ENTRIES - 1)];
     if (t.vpage != vpage + 1) {  // stored +1 so that the zeroed table starts empty
