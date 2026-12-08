@@ -165,6 +165,25 @@ uint64_t measure_one_block_access_time(volatile void* p1, volatile void* p2)
 
     return t1 - t0;
 
+    #elif defined(__riscv)
+    // Touch both lines first: small TLBs would otherwise miss on nearly every random pair, and
+    // the page walk reads memory between the timed accesses. The flushes before the touch cache
+    // the physical addresses, so the system call this may take happens before the touch.
+    clflush(p1);
+    clflush(p2);
+    (void)*(volatile char *)p1;
+    (void)*(volatile char *)p2;
+    clflush(p1);
+    clflush(p2);
+    mfence();
+    (void)*(volatile char *)p1;
+    mfence();
+    t0 = rdtsc();
+    (void)*(volatile char *)p2;
+    mfence();
+    t1 = rdtsc();
+    return t1 - t0;
+
     #else // Default to x86
     asm volatile("clflush (%0)" ::"r"(p1));
     asm volatile("clflush (%0)" ::"r"(p2));

@@ -112,6 +112,21 @@ static inline __attribute__((always_inline)) uint64_t rdtscp(void) {
     return timer_value;
 }
 
+#elif defined(__riscv)
+
+// No user-level flush instruction without Zicbom: flush through the cache controller (utils.cpp)
+void riscv_flush_line(volatile void *p);
+static inline __attribute__((always_inline)) void clflush(volatile void *p) { riscv_flush_line(p); }
+static inline __attribute__((always_inline)) void mfence(void) { asm volatile("fence iorw, iorw" ::: "memory"); }
+static inline __attribute__((always_inline)) void lfence(void) { asm volatile("fence ir, ir" ::: "memory"); }
+// The cycle counter runs only once riscv_flush_line() has started it
+static inline __attribute__((always_inline)) uint64_t rdtsc(void) {
+    uint64_t c;
+    asm volatile("rdcycle %0" : "=r"(c) :: "memory");
+    return c;
+}
+static inline __attribute__((always_inline)) uint64_t rdtscp(void) { return rdtsc(); }
+
 #else // Assuming x86_64 for non-ARM
 
 /**
